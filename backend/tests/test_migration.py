@@ -63,6 +63,19 @@ class MigrationTests(unittest.TestCase):
         self.assertFalse(migrate.migrate(self.path))
         self.assertEqual(self.query("SELECT COUNT(*) FROM versions"), [(2,)])
 
+    def test_v1_database_gets_dismissal_flag_without_changing_rows(self):
+        migrate.migrate(self.path)
+        c = sqlite3.connect(self.path)
+        c.execute("PRAGMA user_version = 1")
+        c.execute("ALTER TABLE items DROP COLUMN dismissed")
+        c.commit()
+        c.close()
+        before = self.query("SELECT id, value, label FROM items ORDER BY id")
+        self.assertTrue(migrate.migrate(self.path))
+        self.assertEqual(self.query("SELECT id, value, label FROM items ORDER BY id"), before)
+        self.assertEqual(self.query("SELECT dismissed FROM items ORDER BY id"), [(0,)] * len(before))
+        self.assertEqual(self.query("PRAGMA user_version"), [(2,)])
+
     def test_failure_rolls_back(self):
         before = self.path.read_bytes()
         with patch.object(migrate.json, "dumps", side_effect=RuntimeError("boom")):

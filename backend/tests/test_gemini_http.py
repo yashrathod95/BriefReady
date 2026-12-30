@@ -15,11 +15,15 @@ def answer(items):
     return 200, {"candidates": [{"content": {"role": "model", "parts": [{"text": text}]}}]}
 
 
+def answer_text(text):
+    return 200, {"candidates": [{"content": {"role": "model", "parts": [{"text": text}]}}]}
+
+
 class Handler(BaseHTTPRequestHandler):
-    reply, delay = (500, {}), 0
+    reply, delay, last_request = (500, {}), 0, None
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        Handler.last_request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         time.sleep(Handler.delay)
         status, body = Handler.reply
         try:
@@ -53,6 +57,23 @@ class GeminiHttpTests(test_backend.BackendTests):
         Handler.reply = answer([{"category": "budget", "value": "20k", "source_quote": text}])
         brief = main.create_brief(CreateBriefRequest(original_text=text))
         self.assertEqual(brief.extraction_mode, "gemini")
+        schema = Handler.last_request["generationConfig"]["responseJsonSchema"]
+
+        def schema_keys(value):
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    yield key
+                    yield from schema_keys(child)
+            elif isinstance(value, list):
+                for child in value:
+                    yield from schema_keys(child)
+
+        keys = set(schema_keys(schema))
+        self.assertNotIn("additional_properties", keys)
+        self.assertNotIn("additionalProperties", keys)
+        self.assertNotIn("maxItems", schema["properties"]["items"])
+        self.assertEqual(schema["properties"]["items"]["items"]["required"], ["category", "value"])
+
         text = "Actually, make it 30k."
         Handler.reply = answer([{"category": "budget", "value": "30k", "source_quote": text,
                                  "relation": "replaces"}])
@@ -65,6 +86,13 @@ class GeminiHttpTests(test_backend.BackendTests):
                  "bad key": ((403, {"error": {"code": 403}}), 0),
                  "empty response": ((200, {}), 0),
                  "bad item": (answer([{"value": "no category"}]), 0),
+                 "malformed JSON": (answer_text('{"items": ['), 0),
+                 "wrong field type": (answer([{"category": "budget", "value": ["not text"]}]), 0),
+                 "unexpected category": (answer([{"category": "Budget Name", "value": "value"}]), 0),
+                 "oversized question": (answer([{"category": "budget", "value": "value",
+                                                  "question": "q" * 501}]), 0),
+                 "unknown response field": (answer([{"category": "budget", "value": "value",
+                                                      "api_key": "must not be accepted"}]), 0),
                  "timeout": (answer([]), 2)}
         before = self.dump()
         for name, (reply, delay) in cases.items():

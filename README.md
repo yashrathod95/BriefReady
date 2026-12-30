@@ -35,7 +35,7 @@ The browser calls the FastAPI service. The backend sends messages and replies to
 
 BriefReady uses Gemini to extract structured requirements from client messages and replies. Those texts are sent from the backend to Google’s Gemini API. The API key stays on the backend and must not be placed in frontend environment variables. Deterministic application rules check source quotes, ambiguity, and reconciliation after extraction; the model’s output is not treated as automatically correct.
 
-Set `GEMINI_API_KEY` in `backend/.env` for live extraction. Without a key, creating a new brief uses a deliberately limited demo extractor. Reply merging requires Gemini. Gemini availability can vary: live requests during release verification returned provider `503 UNAVAILABLE` errors, so live end-to-end extraction is not guaranteed by the local test suite.
+Gemini availability can vary, and the local test suite does not call the live service.
 
 ## Requirements
 
@@ -105,7 +105,7 @@ npm run build
 
 The backend suite includes deterministic rule tests, API/reconciliation tests, migration and export tests, plus Google SDK HTTP behavior tests against a local stand-in server. These tests do not call Google or prove live Gemini availability.
 
-**Latest workspace verification:** 39 backend tests passed; the frontend production build passed. Live Gemini requests returned provider 503 errors during verification.
+**Latest workspace verification:** 62 backend tests passed. A live Gemini smoke test (create and reply merge) passed on 30 December 2026.
 
 ## Data and migrations
 

@@ -2,8 +2,10 @@ import json
 import sqlite3
 import sys
 import tempfile
+import threading
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -90,18 +92,160 @@ class BackendTests(unittest.TestCase):
             UpdateItemRequest(value="x" * 501)
 
     def test_replacement_keeps_old_value_and_quote(self):
-        self.reply("Actually, make it 40k.", said("budget", "40k", "Actually, make it 40k.", relation="replaces"))
+        result = self.reply("Actually, make it 40k.", said("budget", "40k", "Actually, make it 40k.", relation="replaces"))
+        self.assertEqual(result.reply_outcome, "updated")
         item = self.item("budget")
         self.assertEqual((item.value, item.label.value), ("40k", "CONFIRMED"))
         change = next(c for c in main.get_brief_versions(self.id)[0]["changes"] if c["field"] == "value")
         self.assertEqual((change["old"], change["old_quote"]), ("50k", "Budget is 50k."))
 
+    def test_reply_that_changes_no_requirement_is_audited_as_no_change(self):
+        before = self.dump()
+        result = self.reply("Thanks, I will review this.")
+        self.assertEqual(result.reply_outcome, "no_change")
+        self.assertEqual(self.item("budget").value, "50k")
+        self.assertIn("[Client Reply]:\nThanks, I will review this.", result.original_text)
+        versions = main.get_brief_versions(self.id)
+        self.assertEqual(len(versions), 1)
+        self.assertNotEqual(self.dump(), before)  # reply persisted without a duplicate version snapshot
+
+    def test_brief_changed_while_gemini_runs_is_rejected(self):
+        text = "Actually, make it 40k."
+        candidate = said("budget", "40k", text, relation="replaces")
+
+        def extraction(_text, _existing):
+            self.edit("budget", "45k")
+            return [candidate], "gemini"
+
+        with patch.object(main, "extract_items_from_text", side_effect=extraction):
+            with self.assertRaises(HTTPException) as ctx:
+                main.merge_client_reply(self.id, ClientReplyRequest(reply_text=text))
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertEqual(self.item("budget").value, "45k")
+        self.assertEqual(len(main.get_brief_versions(self.id)), 2)
+        self.assertNotIn("[Client Reply]:", main._load_brief(self.id).original_text)
+
+    def test_dismissing_requirement_preserves_item_evidence_and_history(self):
+        item = self.item("budget")
+        before_evidence = list(item.evidence)
+        result = main.dismiss_requirement(self.id, item.id)
+        dismissed = next(i for i in result.items if i.id == item.id)
+        self.assertTrue(dismissed.dismissed)
+        self.assertEqual(dismissed.value, item.value)
+        self.assertEqual(dismissed.evidence, before_evidence)
+        self.assertFalse(any(q.related_item_category == "budget" for q in result.questions))
+        version = main.get_brief_versions(self.id)[0]
+        self.assertEqual(version["changes"][0]["field"], "dismissed")
+        self.assertEqual((version["changes"][0]["old"], version["changes"][0]["new"]), (0, 1))
+
+    def test_dismissed_missing_item_is_not_an_open_question_and_can_be_reactivated(self):
+        item = self.item("definition_of_done")
+        result = main.dismiss_requirement(self.id, item.id)
+        self.assertTrue(next(i for i in result.items if i.id == item.id).dismissed)
+        self.assertFalse(any(q.related_item_category == "definition_of_done" for q in result.questions))
+        result = main.update_item(self.id, item.id, UpdateItemRequest(value="Works on mobile"))
+        active = next(i for i in result.items if i.id == item.id)
+        self.assertFalse(active.dismissed)
+        self.assertEqual(active.label.value, "DRAFT")
+
+    def test_reopening_dismissed_requirement_without_editing_value(self):
+        item = self.item("budget")
+        main.dismiss_requirement(self.id, item.id)
+        result = main.update_item(self.id, item.id, UpdateItemRequest(value=item.value))
+        active = next(i for i in result.items if i.id == item.id)
+        self.assertFalse(active.dismissed)
+        self.assertEqual(len(main.get_brief_versions(self.id)), 3)
+
+    def test_requirement_deletion_preserves_full_record_and_evidence_in_version(self):
+        item = self.item("budget")
+        prior_versions = len(main.get_brief_versions(self.id))
+        response = main.delete_requirement(self.id, item.id)
+        self.assertEqual(response, {"deleted": True, "id": item.id, "brief_id": self.id})
+        self.assertFalse(any(i.id == item.id for i in main._load_brief(self.id).items))
+        with sqlite3.connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM evidence WHERE item_id=?", (item.id,)).fetchone()[0], 0)
+        versions = main.get_brief_versions(self.id)
+        self.assertEqual(len(versions), prior_versions + 1)
+        change = versions[0]["changes"][0]
+        self.assertEqual(change["field"], "deleted")
+        self.assertEqual(change["old"]["value"], item.value)
+        self.assertEqual([(e["quote"], e["relation"]) for e in change["old"]["evidence"]],
+                         [(e["quote"], e["relation"]) for e in item.evidence])
+
+    def test_whole_brief_deletion_is_scoped_and_cascades_related_rows(self):
+        other_text = "Other brief requirement is 20k."
+        with patch.object(main, "extract_items_from_text",
+                          return_value=([said("budget", "20k", other_text)], "gemini")):
+            other_id = main.create_brief(CreateBriefRequest(original_text=other_text)).id
+        other_item = self.item("budget", main._load_brief(other_id))
+        self.assertTrue(main.delete_brief(self.id)["deleted"])
+        with self.assertRaises(HTTPException):
+            main._load_brief(self.id)
+        self.assertEqual(main._load_brief(other_id).id, other_id)
+        with sqlite3.connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM items WHERE request_id=?", (self.id,)).fetchone()[0], 0)
+            self.assertGreater(conn.execute("SELECT COUNT(*) FROM items WHERE request_id=?", (other_id,)).fetchone()[0], 0)
+            self.assertGreater(conn.execute("SELECT COUNT(*) FROM evidence WHERE item_id=?", (other_item.id,)).fetchone()[0], 0)
+            self.assertGreater(conn.execute("SELECT COUNT(*) FROM versions WHERE request_id=?", (other_id,)).fetchone()[0], 0)
+
+    def test_long_accumulated_noop_reply_is_preserved_in_version_history(self):
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("UPDATE requests SET original_text=? WHERE id=?", ("x" * 4990, self.id))
+        reply = "Thanks, I will review this."
+        with patch.object(main, "extract_items_from_text", return_value=([], "gemini")):
+            result = main.merge_client_reply(self.id, ClientReplyRequest(reply_text=reply))
+        self.assertEqual(result.reply_outcome, "no_change")
+        self.assertEqual(result.reply_audit_location, "version_history")
+        self.assertEqual(len(result.original_text), 4990)
+        version = main.get_brief_versions(self.id)[0]
+        self.assertEqual(version["client_reply"], reply)
+        self.assertEqual(version["changes"], [])
+
+    def test_long_accumulated_changed_reply_is_preserved_in_change_history(self):
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("UPDATE requests SET original_text=? WHERE id=?", ("x" * 4990, self.id))
+        reply = "Actually, make it 40k."
+        with patch.object(main, "extract_items_from_text",
+                          return_value=([said("budget", "40k", reply, relation="replaces")], "gemini")):
+            result = main.merge_client_reply(self.id, ClientReplyRequest(reply_text=reply))
+        self.assertEqual((result.reply_outcome, result.reply_audit_location), ("updated", "version_history"))
+        self.assertEqual(len(result.original_text), 4990)
+        version = main.get_brief_versions(self.id)[0]
+        self.assertEqual(version["client_reply"], reply)
+        self.assertEqual(self.item("budget").value, "40k")
+
+    def test_two_concurrent_replies_only_one_applies_to_the_same_snapshot(self):
+        barrier = threading.Barrier(2)
+
+        def extraction(text, _existing):
+            barrier.wait(timeout=5)
+            amount = "40k" if "40k" in text else "30k"
+            return [said("budget", amount, text, relation="replaces")], "gemini"
+
+        def run(text):
+            try:
+                return main.merge_client_reply(self.id, ClientReplyRequest(reply_text=text))
+            except HTTPException as exc:
+                return exc
+
+        with patch.object(main, "extract_items_from_text", side_effect=extraction):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(run, ("Actually, make it 40k.", "Actually, make it 30k.")))
+        self.assertEqual(sum(isinstance(result, HTTPException) and result.status_code == 409
+                             for result in results), 1)
+        self.assertEqual(sum(not isinstance(result, HTTPException) and result.reply_outcome == "updated"
+                             for result in results), 1)
+        self.assertIn(self.item("budget").value, {"40k", "30k"})
+        self.assertEqual(len(main.get_brief_versions(self.id)), 2)
+
     def test_conflict_is_pending_not_overwritten_then_resolved(self):
-        self.reply("We can spend 40k.", said("budget", "40k", "We can spend 40k."))
+        result = self.reply("We can spend 40k.", said("budget", "40k", "We can spend 40k."))
+        self.assertEqual(result.reply_outcome, "updated")
         item = self.item("budget")
         self.assertEqual((item.value, item.pending_value, item.label.value, item.needs_clarification),
                          ("50k", "40k", "DRAFT", True))
-        self.reply("Yes, 40k is right.", said("budget", "40k", "Yes, 40k is right."))
+        result = self.reply("Yes, 40k is right.", said("budget", "40k", "Yes, 40k is right."))
+        self.assertEqual(result.reply_outcome, "updated")
         self.assertEqual((self.item("budget").value, self.item("budget").pending_value), ("40k", None))
 
     def test_vague_or_unquoted_reply_does_not_confirm(self):

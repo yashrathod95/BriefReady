@@ -89,12 +89,16 @@ def manual_edit(conn, request_id, item_id, value):
         return False
     value = value.strip() or PLACEHOLDER
     if value == row["value"]:
+        if row["dismissed"]:
+            changes = []
+            _update(conn, row, "manual", changes, dismissed=0)
+            record_version(conn, request_id, f"Requirement reopened: {row['category']}", changes)
         return True
     empty, changes = value == PLACEHOLDER, []
     _evidence(conn, item_id, row["source_quote"], "superseded")
     _update(conn, row, "manual", changes, value=value, label="MISSING" if empty else "DRAFT",
             source="none" if empty else "manual", source_quote=None, conflict_quote=None,
-            pending_value=None, needs_clarification=0, edited_by_user=1)
+            pending_value=None, needs_clarification=0, edited_by_user=1, dismissed=0)
     record_version(conn, request_id, f"Manual edit: {row['category']}", changes)
     return True
 
@@ -103,7 +107,7 @@ def set_delivery(conn, request_id, item_id, status):
     row = conn.execute("SELECT * FROM items WHERE id=? AND request_id=?", (item_id, request_id)).fetchone()
     if not row:
         return False
-    if row["category"] not in TRACKED or row["label"] == "MISSING":
+    if row["category"] not in TRACKED or row["label"] == "MISSING" or row["dismissed"]:
         raise ValueError("Delivery is tracked only for recorded pages, features and acceptance criteria.")
     changes = []
     _update(conn, row, "manual", changes, delivery_status=status)
@@ -113,7 +117,7 @@ def set_delivery(conn, request_id, item_id, status):
 
 
 def add_manual(conn, request_id, category, value):
-    blank = conn.execute("SELECT id FROM items WHERE request_id=? AND category=? AND label='MISSING'",
+    blank = conn.execute("SELECT id FROM items WHERE request_id=? AND category=? AND label='MISSING' AND dismissed=0",
                          (request_id, category)).fetchone()
     if blank:
         manual_edit(conn, request_id, blank["id"], value)
@@ -135,6 +139,31 @@ def insert_extracted(conn, request_id, item, now):
         needs_clarification=int(status == "DRAFT"))
     _evidence(conn, item_id, item.source_quote, "supports")
     _evidence(conn, item_id, item.conflict_quote, "conflicts")
+
+
+def dismiss_item(conn, request_id, item_id):
+    row = conn.execute("SELECT * FROM items WHERE id=? AND request_id=?", (item_id, request_id)).fetchone()
+    if not row or row["dismissed"]:
+        return False
+    changes = []
+    _update(conn, row, "manual", changes, dismissed=1)
+    record_version(conn, request_id, f"Requirement dismissed: {row['category']}", changes)
+    return True
+
+
+def delete_item(conn, request_id, item_id):
+    row = conn.execute("SELECT * FROM items WHERE id=? AND request_id=?", (item_id, request_id)).fetchone()
+    if not row:
+        return False
+    evidence = [dict(e) for e in conn.execute(
+        "SELECT quote, relation, recorded_at FROM evidence WHERE item_id=? ORDER BY id", (item_id,))]
+    deleted_record = {**dict(row), "evidence": evidence}
+    conn.execute("DELETE FROM items WHERE id=? AND request_id=?", (item_id, request_id))
+    record_version(conn, request_id, f"Requirement deleted: {row['category']}", [{
+        "item_id": item_id, "category": row["category"], "field": "deleted",
+        "old": deleted_record, "new": None, "source": "manual",
+    }])
+    return True
 
 
 add_manual.insert_extracted = insert_extracted
@@ -213,7 +242,7 @@ def merge(conn, request_id, reply, raw_items):
                      or re.search(EXPLICIT_REPLACEMENT, reply, re.I))
                 and not re.search(r"\b(launch|go[- ]live|deadline|site online|website online)\b", quote, re.I)):
             continue  # a date attached to another deliverable is not a project launch date
-        rows = conn.execute("SELECT * FROM items WHERE request_id=? AND category=? ORDER BY id",
+        rows = conn.execute("SELECT * FROM items WHERE request_id=? AND category=? AND dismissed=0 ORDER BY id",
                             (request_id, category)).fetchall()
         if not _tokens(quote):
             continue  # "Yes", "Okay", "Sounds good": approves nothing in particular
@@ -286,4 +315,7 @@ def merge(conn, request_id, reply, raw_items):
         for change in changes[start:]:
             change["quote"] = quote
             change["old_quote"] = row["source_quote"]
-    record_version(conn, request_id, "Merged client reply", changes, reply)
+    changed = bool(changes)
+    if changed:
+        record_version(conn, request_id, "Merged client reply", changes, reply)
+    return changed

@@ -20,6 +20,7 @@ class BriefItem(BaseModel):
     edited_by_user: bool = False
     source: str = "none"
     needs_clarification: bool = False
+    dismissed: bool = False
     pending_value: Optional[str] = None
     delivery_status: str = "not_started"
     evidence: List[dict] = []
@@ -78,3 +79,5 @@ class BriefResponse(BaseModel):
     questions: List[BriefQuestion]
     deliverables: List[str]  # Confirmed items only
     extraction_mode: Optional[str] = None
+    reply_outcome: Optional[Literal["updated", "no_change"]] = None
+    reply_audit_location: Optional[Literal["original_text", "version_history"]] = None

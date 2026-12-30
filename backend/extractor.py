@@ -4,8 +4,8 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parent / ".env")
 import json
 import os
-from typing import List
-from pydantic import BaseModel
+from typing import List, Literal
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
 
 from .schemas import BriefItem, Label
 
@@ -33,18 +33,51 @@ STRICT RULES:
 
 
 class ExtractedItem(BaseModel):
-    category: str
-    value: str
-    source_quote: str | None = None
-    conflict_quote: str | None = None
-    question: str | None = None
-    unclear: bool = False
-    target_id: int | None = None
-    relation: str = "states"
+    model_config = ConfigDict(extra="forbid", str_max_length=5000)
+
+    category: StrictStr = Field(min_length=1, max_length=100, pattern=r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
+    value: StrictStr = Field(min_length=1, max_length=500)
+    source_quote: StrictStr | None = Field(default=None, max_length=5000)
+    conflict_quote: StrictStr | None = Field(default=None, max_length=5000)
+    question: StrictStr | None = Field(default=None, max_length=500)
+    unclear: StrictBool = False
+    target_id: StrictInt | None = Field(default=None, ge=1)
+    relation: Literal["states", "agrees", "replaces"] = "states"
 
 
 class ExtractionOutput(BaseModel):
-    items: List[ExtractedItem]
+    model_config = ConfigDict(extra="forbid")
+
+    items: List[ExtractedItem] = Field(max_length=50)
+
+
+# Gemini's response_json_schema endpoint accepts a limited JSON Schema subset.
+# Keep this remote generation schema intentionally structural; the stricter
+# Pydantic models above remain authoritative for all local type, length,
+# category-pattern, item-count, enum, and extra-field validation.
+GEMINI_RESPONSE_JSON_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string"},
+                    "value": {"type": "string"},
+                    "source_quote": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "conflict_quote": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "question": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "unclear": {"type": "boolean"},
+                    "target_id": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                    "relation": {"type": "string", "enum": ["states", "agrees", "replaces"]},
+                },
+                "required": ["category", "value"],
+            },
+        },
+    },
+    "required": ["items"],
+}
 
 
 class ExtractionError(Exception):
@@ -113,11 +146,13 @@ def extract_items_from_text(original_text: str, existing: list | None = None):
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
                 response_mime_type="application/json",
-                response_schema=ExtractionOutput,
+                response_json_schema=GEMINI_RESPONSE_JSON_SCHEMA,
                 temperature=0.0,
             ),
         )
         return ExtractionOutput.model_validate_json(response.text).items, "gemini"
     except Exception as e:
+        # Provider output is untrusted. Convert JSON, schema, type, and SDK
+        # failures to the same controlled API error without logging user text.
         print(f"[extractor] Gemini request failed ({type(e).__name__})")
         raise ExtractionError("Gemini request failed. Nothing was changed; please retry.") from e

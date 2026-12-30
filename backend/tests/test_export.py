@@ -35,6 +35,13 @@ class ExportTests(BackendTests):
         self.assertIn("**CONFIRMED**", md)
         self.assertIn("Previous client quote: “Budget is 50k.”", md)
 
+    def test_deleted_requirement_and_evidence_remain_in_markdown_history(self):
+        item = self.item("budget")
+        main.delete_requirement(self.id, item.id)
+        md = self.export()
+        self.assertIn(f"Deleted requirement #{item.id}: 50k", md)
+        self.assertIn("Preserved evidence (supports): “Budget is 50k.”", md)
+
     def test_special_characters_and_multiline_stay_inert(self):
         self.reply(NASTY, said("pages_and_features", "Page <script> *bold*", "Page <script> *bold*"))
         md = self.export()

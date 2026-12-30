@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .database import DB_PATH
 
-VERSION = 1
+VERSION = 2
 KEPT = ("id", "request_id", "category", "value", "source_quote",
         "conflict_quote", "question", "edited_by_user")
 
@@ -129,16 +129,28 @@ def _upgrade(conn):
         raise RuntimeError("Migration check failed: foreign keys")
 
 
+def _upgrade_v2(conn):
+    """Add a persisted dismissal flag without changing existing requirement data."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(items)")}
+    if "dismissed" not in columns:
+        conn.execute("ALTER TABLE items ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0 CHECK(dismissed IN (0,1))")
+
+
 def migrate(path=DB_PATH):
     """Migrate the file in place inside one transaction. Returns False if already done."""
     conn = sqlite3.connect(path, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
-        if conn.execute("PRAGMA user_version").fetchone()[0] >= VERSION:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version >= VERSION:
             return False
         conn.execute("BEGIN IMMEDIATE")
         try:
-            _upgrade(conn)
+            if version < 1:
+                _upgrade(conn)
+                version = 1
+            if version < 2:
+                _upgrade_v2(conn)
             conn.execute(f"PRAGMA user_version = {VERSION}")
             conn.execute("COMMIT")
         except BaseException:

@@ -3,7 +3,8 @@ import re
 
 TRACKED = ("pages_and_features", "definition_of_done")
 FIELDS = {"value": "Value", "label": "Status", "source_quote": "Client quote",
-          "conflict_quote": "Conflicting quote", "pending_value": "Pending value", "delivery_status": "Delivery"}
+          "conflict_quote": "Conflicting quote", "pending_value": "Pending value", "delivery_status": "Delivery",
+          "deleted": "Deleted requirement"}
 SOURCES = {"manual": "manual edit", "client_reply": "client reply", "migration": "migration"}
 ORIGIN = {"client": "Client statement", "manual": "Manually proposed (not client-approved)",
           "unverified": "Unverified extraction", "none": "No information yet"}
@@ -74,6 +75,13 @@ def to_markdown(brief, versions):
             out.append("No field-level changes were recorded for this entry.")
         for c in changes or []:
             if c["field"] in FIELDS:
+                if c["field"] == "deleted":
+                    deleted = c["old"]
+                    out.append(f"- Deleted requirement #{c['item_id']}: {esc(deleted['value'])} "
+                               f"(previous status: {deleted['label']}; source: {ORIGIN.get(deleted['source'], deleted['source'])})")
+                    for evidence in deleted.get("evidence", []):
+                        out.append(f"  - Preserved evidence ({esc(evidence['relation'])}): “{esc(evidence['quote'])}”")
+                    continue
                 out.append(f"- {name(c['category'])} #{c['item_id']}, {FIELDS[c['field']]}: "
                            f"{shown(c['field'], c['old'])} → {shown(c['field'], c['new'])} "
                            f"({SOURCES.get(c['source'], c['source'])})")

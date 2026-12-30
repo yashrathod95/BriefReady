@@ -1,15 +1,28 @@
 import os
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 DB_PATH = Path(os.getenv("BRIEFREADY_DB") or Path(__file__).parent / "briefready.db")
 
 
-def get_connection() -> sqlite3.Connection:
+@contextmanager
+def get_connection() -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        yield conn
+        conn.commit()
+    except BaseException:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
 
 
 def init_db() -> None:
@@ -20,7 +33,7 @@ def init_db() -> None:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name='items'").fetchone()
     if exists:
-        if version < 1:
+        if version < 2:
             raise RuntimeError("Old database. Run: python -m backend.migrate --apply")
         return
     with get_connection() as conn:
