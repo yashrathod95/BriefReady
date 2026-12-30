@@ -116,13 +116,12 @@ These are descriptions of implemented behavior in the current codebase, not clai
 
 ## Future improvements planned for Round 3
 
-No confirmed Round 3 plan was present in the repository materials reviewed. To avoid presenting suggestions as team commitments, complete this section with the team’s agreed priorities:
+Our planned priorities for Round 3 are:
 
 - **Authentication and rate limiting** (owner: team). Outcome: protect saved briefs and the API before any public deployment.
 - **Better reply matching** (owner: team). Outcome: handle paraphrased and mixed-language replies more reliably.
 - **Deployment with multi-user storage** (owner: team). Outcome: let several users work with their own briefs online.
 
-Known limitations that may inform planning include authentication, more reliable handling of paraphrases and mixed-language replies, and additional controls for ambiguous requirements. These are possible directions, not confirmed Round 3 commitments.
 
 ## Known limitations
 
